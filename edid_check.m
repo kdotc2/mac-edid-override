@@ -96,7 +96,13 @@ int main(int argc, const char *argv[]) {
                         if (r == 0 && edid) {
                             long len = CFDataGetLength(edid);
                             printf("  External EDID: %ld bytes\n", len);
-                            NSString *edidPath = [@"~/.config/edid-override/edid.bin" stringByExpandingTildeInPath];
+                            NSString *monitorID = @"unknown";
+                            if (len >= 12) {
+                                const uint8_t *b = CFDataGetBytePtr(edid);
+                                monitorID = [NSString stringWithFormat:@"%02X%02X%02X%02X", b[8], b[9], b[10], b[11]];
+                            }
+                            printf("  Monitor ID: %s\n", monitorID.UTF8String);
+                            NSString *edidPath = [[NSString stringWithFormat:@"~/.config/edid-override/edids/%@.bin", monitorID] stringByExpandingTildeInPath];
                             NSData *ourEdid = [NSData dataWithContentsOfFile:edidPath];
                             NSData *currentEdid = (__bridge NSData *)edid;
                             if (ourEdid && [currentEdid isEqualToData:ourEdid]) {
