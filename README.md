@@ -57,6 +57,10 @@ To support several monitors, pass more pairs:
 
 Each EDID is only applied to the monitor model with that ID. See [Monitor IDs](#monitor-ids) below.
 
+> **Note:** Tested with a U4025QW and an MSI MEG 342C OLED connected together, where only the U4025QW had a custom EDID. Custom EDIDs on two monitors at once have only been tested with simulated displays. Two identical monitors get the same EDID, including the serial number, so macOS may mix them up.
+
+**Upgrading from a version that used a single `edid.bin`:** run `./install.sh` without arguments. It clears the old override and moves `edid.bin` to its monitor ID.
+
 The EDID override will auto-apply on every login, on reconnect and after sleep/wake.
 
 > **Note:** Your screen will briefly flicker after install, on each login, and after waking from sleep — this is normal. The display is rebuilding its mode table with the new refresh rate timings.
@@ -129,7 +133,7 @@ The installer refuses a corrupt EDID file, or one whose own ID doesn't match the
 1. The tool calls `IOAVServiceSetVirtualEDIDMode`, a private IOKit API, to inject a modified EDID (Extended Display Identification Data) into the display pipeline
 2. The DCP (Display Coprocessor) on Apple Silicon reads the new EDID and rebuilds the display mode table with the additional refresh rate timings
 3. macOS sees the new modes and makes them available in System Settings
-4. A background daemon runs via LaunchAgent — it injects the EDID at login, watches for display changes (sleep/wake, plug/unplug) via `CGDisplayRegisterReconfigurationCallback`, and also checks every 5 seconds as a safety net. If a display doesn't take its EDID after 3 attempts, the daemon pauses for 10 minutes to avoid constant flickering
+4. A background daemon runs via LaunchAgent — it injects the EDID at login, watches for display changes (sleep/wake, plug/unplug) via `CGDisplayRegisterReconfigurationCallback`, and also checks every 5 seconds as a safety net. If a display doesn't take its EDID after 3 attempts, the daemon waits 10 minutes before the next one, to avoid constant flickering. Unplugging the display or waking the Mac ends the wait
 
 The modified EDID adds DisplayID Type I Detailed Timing descriptors for 100Hz and 110Hz with timing parameters that the M1 Max GPU can drive (pixel clock under ~1.33 GHz).
 
@@ -145,7 +149,7 @@ The modified EDID adds DisplayID Type I Detailed Timing descriptors for 100Hz an
 # Apply a specific EDID file once, to the monitor model it was made for
 ~/.config/edid-override/edid_override /path/to/custom_edid.bin
 
-# Stop daemon and clear the EDID override on all external displays (revert to factory)
+# Stop daemon and clear the EDID override on all external displays, also if another tool set it (revert to factory)
 ~/.config/edid-override/edid_override --reset
 
 # Explicitly re-enable daemon and apply the installed EDIDs (alias for the no-arg command)
@@ -155,6 +159,7 @@ The modified EDID adds DisplayID Type I Detailed Timing descriptors for 100Hz an
 ~/.config/edid-override/edid_override --status
 
 # Save the EDID of each external display to edids/private/ (run from the repo, git ignores that folder)
+# Run --reset first if an older version or another tool may have set an override
 ./edid_override --dump
 
 # Create a custom EDID with extra modes
@@ -219,12 +224,20 @@ To create a custom EDID:
    ```bash
    ./edid_override --add-modes edids/private/my-monitor-edid-dump.bin 5120x2160@100 5120x2160@110
    ```
-   This adds standard reduced-blanking (CVT-RB) timings, like the included Dell EDIDs. It warns you if a mode is over the limit of your Mac or your monitor. For anything else, use a tool like [AW EDID Editor](https://www.analogway.com/apac/products/software-tools/aw-edid-editor/)
+   This adds standard reduced-blanking (CVT-RB) timings, like the included Dell EDIDs. It warns you if a mode is over the limit of your Mac or your monitor. The number of modes is limited by the free space in the EDID: two for the U4025QW, up to five for others. For anything else, use a tool like [AW EDID Editor](https://www.analogway.com/apac/products/software-tools/aw-edid-editor/)
 
 3. Install it with its [monitor ID](#monitor-ids):
    ```bash
    ./install.sh <MONITOR_ID> /path/to/your/custom_edid.bin
    ```
+
+## Tests
+
+```bash
+./tests/run.sh
+```
+
+The tests use simulated displays and a temporary home folder, so they don't change your displays or your installation.
 
 ## How This Was Built
 

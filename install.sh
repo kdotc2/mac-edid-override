@@ -3,6 +3,7 @@ set -e
 
 INSTALL_DIR="$HOME/.config/edid-override"
 EDID_DIR="$INSTALL_DIR/edids"
+OLD_EDID="$INSTALL_DIR/edid.bin"
 LAUNCH_AGENT="$HOME/Library/LaunchAgents/com.edid-override.plist"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -40,7 +41,7 @@ fail() {
 if [ $(($# % 2)) -ne 0 ]; then
     fail "Each EDID file needs a monitor ID."
 fi
-if [ $# -eq 0 ] && ! ls "$EDID_DIR"/*.bin &>/dev/null; then
+if [ $# -eq 0 ] && [ ! -f "$OLD_EDID" ] && ! ls "$EDID_DIR"/*.bin &>/dev/null; then
     fail "No EDID installed yet. Pass a monitor ID and an EDID file."
 fi
 
@@ -75,6 +76,19 @@ mkdir -p "$EDID_DIR"
 # Stop the daemon and delete the old binaries: macOS kills a signed binary that was overwritten in place
 if [ -f "$LAUNCH_AGENT" ]; then
     launchctl unload "$LAUNCH_AGENT" 2>/dev/null || true
+fi
+# Older versions applied a single edid.bin to the first external display, whatever its model.
+# Clear that override first, so the display is matched by its own ID and not by the old EDID's
+if [ -f "$OLD_EDID" ]; then
+    echo "  Migrating $OLD_EDID"
+    "$SCRIPT_DIR/edid_override" --clear "$OLD_EDID" || echo "  WARNING: could not clear the old override, replug the monitor"
+    OLD_ID="$("$SCRIPT_DIR/edid_override" --id "$OLD_EDID" 2>/dev/null)" || OLD_ID=""
+    if [ -n "$OLD_ID" ] && [ ! -f "$EDID_DIR/$OLD_ID.bin" ]; then
+        mv "$OLD_EDID" "$EDID_DIR/$OLD_ID.bin"
+    else
+        echo "  WARNING: not a valid EDID, or one is already installed for that monitor. Kept as $OLD_EDID.old"
+        mv "$OLD_EDID" "$OLD_EDID.old"
+    fi
 fi
 rm -f "$INSTALL_DIR/edid_override" "$INSTALL_DIR/edid_check"
 cp "$SCRIPT_DIR/edid_override" "$INSTALL_DIR/edid_override"

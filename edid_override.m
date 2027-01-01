@@ -17,8 +17,10 @@ typedef IOReturn (*CopyEDIDFunc)(IOAVServiceRef, CFDataRef *);
 
 static void *g_iokit = NULL;
 static NSString *g_edidPath = nil; // Explicit EDID file, nil to use the installed ones
-static NSMutableDictionary *g_attempts = nil;    // Monitor ID -> injections since the EDID was last seen active
-static NSMutableDictionary *g_pausedUntil = nil; // Monitor ID -> date until which injection is paused
+
+// Retry limit, by display location (the port's path in the IOKit registry, so identical monitors stay separate)
+static NSMutableDictionary *g_attempts = nil;    // Injections since the EDID was last seen active
+static NSMutableDictionary *g_lastAttempt = nil; // Date of the last injection
 
 static NSString *launchAgentPath(void) {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/LaunchAgents/com.edid-override.plist"];
@@ -157,6 +159,10 @@ static NSData *readEDIDFile(NSString *path) {
             return nil;
         }
     }
+    // Longer than declared is fine: some HDMI 2.1 EDIDs declare fewer extension blocks than they have
+    if (edid.length < 128 * (1 + (NSUInteger)bytes[126])) {
+        return nil;
+    }
     return edid;
 }
 
@@ -183,7 +189,8 @@ static NSData *edidForMonitor(NSString *monitorID) {
     return edid;
 }
 
-static CFArrayRef copyExternalAVServices(void) {
+// Also adds the location of each service to locations, unless it is nil
+static CFArrayRef copyExternalAVServices(NSMutableArray *locations) {
     CreateFunc pCreate = dlsym(g_iokit, "IOAVServiceCreateWithService");
     CFMutableArrayRef services = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
     io_iterator_t iter;
@@ -199,6 +206,9 @@ static CFArrayRef copyExternalAVServices(void) {
                 if (avSvc) {
                     CFArrayAppendValue(services, avSvc);
                     CFRelease(avSvc);
+                    CFStringRef path = IORegistryEntryCopyPath(s, kIOServicePlane);
+                    [locations addObject:path ? (__bridge NSString *)path : @"unknown"];
+                    if (path) CFRelease(path);
                 }
             }
             CFRelease(props);
@@ -245,29 +255,24 @@ static int injectEDID(IOAVServiceRef avSvc, NSData *edid) {
     return 0;
 }
 
-static BOOL isPaused(NSString *monitorID) {
-    return [g_pausedUntil[monitorID] timeIntervalSinceNow] > 0;
+// A display that never takes its EDID would flicker on every attempt, so after 3 in a row wait 10 minutes
+static BOOL isPaused(NSString *location) {
+    return [g_attempts[location] intValue] >= 3 && -[g_lastAttempt[location] timeIntervalSinceNow] < 600;
 }
 
-static void clearAttempts(NSString *monitorID) {
-    [g_attempts removeObjectForKey:monitorID];
-    [g_pausedUntil removeObjectForKey:monitorID];
+static void clearAttempts(NSString *location) {
+    [g_attempts removeObjectForKey:location];
+    [g_lastAttempt removeObjectForKey:location];
 }
 
-// A display that never takes its EDID would flicker on every attempt, so pause after 3 in a row
-static BOOL mayAttempt(NSString *monitorID) {
-    if (isPaused(monitorID)) {
-        return NO;
+// Gives displays that were unplugged a fresh start. An injection can make a display disappear for a
+// moment, so one that is missing right after an attempt doesn't count as unplugged
+static void clearDisconnected(NSArray *connected) {
+    for (NSString *location in g_attempts.allKeys) {
+        if (![connected containsObject:location] && -[g_lastAttempt[location] timeIntervalSinceNow] > 5) {
+            clearAttempts(location);
+        }
     }
-    int attempts = [g_attempts[monitorID] intValue];
-    if (attempts == 3) {
-        printf("Monitor %s: EDID not accepted after 3 attempts, pausing for 10 minutes.\n", monitorID.UTF8String);
-        g_pausedUntil[monitorID] = [NSDate dateWithTimeIntervalSinceNow:600];
-        [g_attempts removeObjectForKey:monitorID];
-        return NO;
-    }
-    g_attempts[monitorID] = @(attempts + 1);
-    return YES;
 }
 
 // Applies the matching EDID to every external display that has one
@@ -279,7 +284,9 @@ static int applyOverrides(void) {
 
     int matched = 0;
     int failed = 0;
-    CFArrayRef services = copyExternalAVServices();
+    NSMutableArray *locations = [NSMutableArray array];
+    CFArrayRef services = copyExternalAVServices(locations);
+    clearDisconnected(locations);
     for (CFIndex i = 0; i < CFArrayGetCount(services); i++) {
         IOAVServiceRef avSvc = CFArrayGetValueAtIndex(services, i);
         NSData *current = currentEDID(avSvc);
@@ -298,15 +305,21 @@ static int applyOverrides(void) {
         matched++;
         if ([current isEqualToData:edid]) {
             printf("Monitor %s: EDID already active, skipping.\n", monitorID.UTF8String);
-            clearAttempts(monitorID);
+            clearAttempts(locations[i]);
             continue;
         }
-        if (!mayAttempt(monitorID)) {
+        if (isPaused(locations[i])) {
             continue;
         }
+        int attempt = [g_attempts[locations[i]] intValue] + 1;
+        g_attempts[locations[i]] = @(attempt);
+        g_lastAttempt[locations[i]] = [NSDate date];
         printf("Monitor %s: injecting %lu byte EDID...\n", monitorID.UTF8String, (unsigned long)edid.length);
         if (injectEDID(avSvc, edid) != 0) {
             failed = 1;
+        }
+        if (attempt >= 3) {
+            printf("Monitor %s: attempt %d in a row, waiting 10 minutes before the next one.\n", monitorID.UTF8String, attempt);
         }
     }
     CFRelease(services);
@@ -322,17 +335,18 @@ static int applyOverrides(void) {
 // Silent check for the daemon's timer, so it only logs when there is something to do
 static BOOL isOverrideMissing(void) {
     BOOL missing = NO;
-    CFArrayRef services = copyExternalAVServices();
+    NSMutableArray *locations = [NSMutableArray array];
+    CFArrayRef services = copyExternalAVServices(locations);
+    clearDisconnected(locations);
     for (CFIndex i = 0; i < CFArrayGetCount(services); i++) {
         NSData *current = currentEDID(CFArrayGetValueAtIndex(services, i));
-        NSString *monitorID = monitorIDFromEDID(current);
-        NSData *edid = edidForMonitor(monitorID);
+        NSData *edid = edidForMonitor(monitorIDFromEDID(current));
         if (!edid) {
             continue;
         }
         if ([current isEqualToData:edid]) {
-            clearAttempts(monitorID);
-        } else if (!isPaused(monitorID)) {
+            clearAttempts(locations[i]);
+        } else if (!isPaused(locations[i])) {
             missing = YES;
         }
     }
@@ -352,7 +366,7 @@ static int doReset(void) {
         usleep(500000);
     }
 
-    CFArrayRef services = copyExternalAVServices();
+    CFArrayRef services = copyExternalAVServices(nil);
     if (CFArrayGetCount(services) == 0) {
         fprintf(stderr, "No external display found.\n");
         CFRelease(services);
@@ -360,6 +374,7 @@ static int doReset(void) {
     }
 
     // Clear every display: an override applied from a file has no installed EDID to match
+    printf("Warning: this clears the EDID override of all external displays, also if another tool set it.\n");
     SetVEDIDFunc setVEDID = dlsym(g_iokit, "IOAVServiceSetVirtualEDIDMode");
     int failed = 0;
     for (CFIndex i = 0; i < CFArrayGetCount(services); i++) {
@@ -379,6 +394,44 @@ static int doReset(void) {
         printf("To re-enable, run: %s/edid_override\n", installDir().UTF8String);
     }
     return 0;
+}
+
+// Clears the override on displays where exactly this EDID is active, and waits for their own EDID to come back
+static int doClear(NSString *path) {
+    NSData *edid = [NSData dataWithContentsOfFile:path];
+    if (!edid) {
+        fprintf(stderr, "Cannot read EDID file: %s\n", path.UTF8String);
+        return 1;
+    }
+
+    SetVEDIDFunc setVEDID = dlsym(g_iokit, "IOAVServiceSetVirtualEDIDMode");
+    int failed = 0;
+    CFArrayRef services = copyExternalAVServices(nil);
+    for (CFIndex i = 0; i < CFArrayGetCount(services); i++) {
+        IOAVServiceRef avSvc = CFArrayGetValueAtIndex(services, i);
+        if (![currentEDID(avSvc) isEqualToData:edid]) {
+            continue;
+        }
+        IOReturn r = setVEDID(avSvc, 0, NULL);
+        if (r != 0) {
+            fprintf(stderr, "Reset failed: 0x%x\n", r);
+            failed = 1;
+            continue;
+        }
+
+        NSData *current = nil;
+        for (int wait = 0; wait < 10; wait++) {
+            usleep(500000);
+            current = currentEDID(avSvc);
+            if (current && ![current isEqualToData:edid]) {
+                break;
+            }
+        }
+        NSString *monitorID = monitorIDFromEDID(current);
+        printf("Override cleared, this display is monitor %s.\n", monitorID ? monitorID.UTF8String : "unknown");
+    }
+    CFRelease(services);
+    return failed;
 }
 
 static int doEnable(void) {
@@ -491,7 +544,7 @@ static void printDisplayMode(CGDirectDisplayID display) {
 }
 
 static int doStatus(void) {
-    CFArrayRef services = copyExternalAVServices();
+    CFArrayRef services = copyExternalAVServices(nil);
     if (CFArrayGetCount(services) == 0) {
         fprintf(stderr, "No external display found.\n");
         CFRelease(services);
@@ -537,7 +590,7 @@ static int doStatus(void) {
 
 // Saves the EDID of every external display to edids/private/ next to this program
 static int doDump(void) {
-    CFArrayRef services = copyExternalAVServices();
+    CFArrayRef services = copyExternalAVServices(nil);
     if (CFArrayGetCount(services) == 0) {
         fprintf(stderr, "No external display found.\n");
         CFRelease(services);
@@ -572,6 +625,8 @@ static int doDump(void) {
         NSError *error = nil;
         if ([edid writeToFile:path options:NSDataWritingWithoutOverwriting error:&error]) {
             printf("%s: saved %s\n", name.UTF8String, path.UTF8String);
+            printf("  Warning: this is not the factory EDID if an older version or another tool set an override.\n");
+            printf("  To be sure, run --reset before --dump.\n");
         } else {
             fprintf(stderr, "%s: %s\n", name.UTF8String, error.localizedDescription.UTF8String);
             failed = 1;
@@ -649,28 +704,73 @@ static double writeTiming(uint8_t *out, int width, int height, double hz) {
     return clock * 1e4;
 }
 
-// Creates a copy of an EDID file with extra modes, by adding one DisplayID extension block
+// Adds a data block to the EDID's DisplayID extension block, which is created if there is none.
+// Returns nil, or the reason why it can't
+static NSString *addToDisplayID(NSMutableData *edid, const uint8_t *data, int size) {
+    uint8_t *bytes = edid.mutableBytes;
+    NSUInteger offset = 0;
+    for (NSUInteger i = 128; i < edid.length; i += 128) {
+        if (bytes[i] != 0x70) {
+            continue;
+        }
+        if (offset != 0) {
+            return @"it has more than one DisplayID block";
+        }
+        offset = i;
+    }
+
+    if (offset == 0) {
+        if (edid.length != 128 * (1 + (NSUInteger)bytes[126])) {
+            return @"it has more extension blocks than it declares";
+        }
+        static const uint8_t emptyBlock[128] = {0x70, 0x12, 0x00, 0x03, 0x00}; // DisplayID 1.2
+        offset = edid.length;
+        bytes[126]++;
+        bytes[127] = checksum(bytes, 127);
+        [edid appendBytes:emptyBlock length:sizeof(emptyBlock)];
+        bytes = edid.mutableBytes;
+    }
+
+    uint8_t *block = bytes + offset;
+    if (block[1] >> 4 != 1) {
+        return @"its DisplayID block is not version 1";
+    }
+
+    // Data blocks have a 3-byte header and start at byte 5. An empty one marks the end
+    int end = 5 + block[2];
+    int position = 5;
+    while (position + 3 <= end && (block[position] != 0 || block[position + 2] != 0)) {
+        position += 3 + block[position + 2];
+    }
+    if (end > 126 || position > end) {
+        return @"its DisplayID block is damaged";
+    }
+    if (position + size > 126) {
+        int room = MAX((126 - position - 3) / 20, 0);
+        return [NSString stringWithFormat:@"its DisplayID block only has room for %d more modes", room];
+    }
+
+    memcpy(block + position, data, size);
+    block[2] = MAX(block[2], position + size - 5);
+    block[5 + block[2]] = checksum(block + 1, 4 + block[2]);
+    block[127] = checksum(block, 127);
+    return nil;
+}
+
+// Creates a copy of an EDID file with extra modes
 static int doAddModes(NSString *path, int modeCount, const char *modes[]) {
     NSData *edid = readEDIDFile(path);
     if (!edid) {
         fprintf(stderr, "Not a valid EDID file: %s\n", path.UTF8String);
         return 1;
     }
-    const uint8_t *original = edid.bytes;
-    if (edid.length != 128 * (1 + original[126])) {
-        fprintf(stderr, "Unsupported EDID: it declares %d extension blocks but has %lu\n",
-                original[126], (unsigned long)edid.length / 128 - 1);
-        return 1;
-    }
     if (modeCount > 5) {
-        fprintf(stderr, "At most 5 modes fit in one block.\n");
+        fprintf(stderr, "At most 5 modes fit in an EDID block.\n");
         return 1;
     }
 
-    // DisplayID 1.2 block holding one list of Type I timings
-    int timingBytes = 20 * modeCount;
-    int sectionBytes = 3 + timingBytes;
-    uint8_t block[128] = {0x70, 0x12, sectionBytes, 0x03, 0x00, 0x03, 0x01, timingBytes};
+    // DisplayID data block with a list of Type I timings
+    uint8_t timings[3 + 5 * 20] = {0x03, 0x01, 20 * modeCount};
     NSMutableString *suffix = [NSMutableString string];
     for (int i = 0; i < modeCount; i++) {
         int width, height;
@@ -682,7 +782,11 @@ static int doAddModes(NSString *path, int modeCount, const char *modes[]) {
             return 1;
         }
 
-        double clock = writeTiming(block + 8 + 20 * i, width, height, hz);
+        double clock = writeTiming(timings + 3 + 20 * i, width, height, hz);
+        if (clock > 0x1000000 * 1e4) {
+            fprintf(stderr, "Mode too large: %s (its pixel clock doesn't fit in an EDID)\n", modes[i]);
+            return 1;
+        }
         [suffix appendFormat:@"-%.0fhz", hz];
         printf("%s: pixel clock %.2f MHz\n", modes[i], clock / 1e6);
         if (clock > macPixelLimit(CFSTR("MaxTotalPixelRate")) ||
@@ -693,14 +797,13 @@ static int doAddModes(NSString *path, int modeCount, const char *modes[]) {
             printf("  Warning: the monitor reports a maximum of %.0f Hz, it may show a black screen\n", monitorMaxRefreshRate(edid));
         }
     }
-    block[5 + sectionBytes] = checksum(block + 1, 4 + sectionBytes);
-    block[127] = checksum(block, 127);
 
     NSMutableData *custom = [NSMutableData dataWithData:edid];
-    uint8_t *bytes = custom.mutableBytes;
-    bytes[126]++;
-    bytes[127] = checksum(bytes, 127);
-    [custom appendBytes:block length:sizeof(block)];
+    NSString *problem = addToDisplayID(custom, timings, 3 + 20 * modeCount);
+    if (problem) {
+        fprintf(stderr, "Cannot add modes to this EDID: %s\n", problem.UTF8String);
+        return 1;
+    }
 
     NSString *output = [NSString stringWithFormat:@"%@%@.bin", path.stringByDeletingPathExtension, suffix];
     NSError *error = nil;
@@ -738,6 +841,8 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
 - (void)onWake:(NSNotification *)note {
     printf("[%s] System wake detected, re-injecting EDID...\n",
            [NSDate.now descriptionWithLocale:nil].UTF8String);
+    [g_attempts removeAllObjects];
+    [g_lastAttempt removeAllObjects];
     // Stagger retries after wake — display may take a moment to be ready
     int delays[] = {1, 3, 5, 8};
     for (int i = 0; i < 4; i++) {
@@ -816,6 +921,7 @@ static void printUsage(FILE *out) {
         "  --id FILE                 Print the monitor ID of an EDID file\n"
         "  --enable                  Start the daemon and apply the installed EDIDs\n"
         "  --reset                   Stop the daemon and clear the override on all external displays\n"
+        "  --clear FILE              Clear the override only on displays where this EDID is active\n"
         "  --daemon                  Keep running, and re-apply on display wake or reconnect\n"
         "  --help                    Show this help\n"
         "\n"
@@ -830,7 +936,7 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         g_iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
         g_attempts = [NSMutableDictionary dictionary];
-        g_pausedUntil = [NSMutableDictionary dictionary];
+        g_lastAttempt = [NSMutableDictionary dictionary];
 
         if (argc > 1) {
             if (strcmp(argv[1], "--help") == 0) {
@@ -842,6 +948,7 @@ int main(int argc, const char *argv[]) {
             if (strcmp(argv[1], "--status") == 0) return doStatus();
             if (strcmp(argv[1], "--dump") == 0) return doDump();
             if (strcmp(argv[1], "--id") == 0 && argc == 3) return doPrintID(pathFromArgument(argv[2]));
+            if (strcmp(argv[1], "--clear") == 0 && argc == 3) return doClear(pathFromArgument(argv[2]));
             if (strcmp(argv[1], "--add-modes") == 0 && argc > 3) {
                 return doAddModes(pathFromArgument(argv[2]), argc - 3, argv + 3);
             }
