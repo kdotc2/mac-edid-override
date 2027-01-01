@@ -427,8 +427,14 @@ static int doClear(NSString *path) {
                 break;
             }
         }
+        // Still the old EDID (or unreadable) after the wait: the override was not cleared
+        if (!current || [current isEqualToData:edid]) {
+            fprintf(stderr, "Override still active after clearing, replug the monitor and try again.\n");
+            failed = 1;
+            continue;
+        }
         NSString *monitorID = monitorIDFromEDID(current);
-        printf("Override cleared, this display is monitor %s.\n", monitorID ? monitorID.UTF8String : "unknown");
+        printf("Override cleared, this display is monitor %s.\n", monitorID.UTF8String);
     }
     CFRelease(services);
     return failed;
@@ -737,12 +743,16 @@ static NSString *addToDisplayID(NSMutableData *edid, const uint8_t *data, int si
     }
 
     // Data blocks have a 3-byte header and start at byte 5. An empty one marks the end
+    // The section's checksum byte sits at 5 + block[2] and must stay inside this block
     int end = 5 + block[2];
+    if (end > 126) {
+        return @"its DisplayID block is damaged";
+    }
     int position = 5;
     while (position + 3 <= end && (block[position] != 0 || block[position + 2] != 0)) {
         position += 3 + block[position + 2];
     }
-    if (end > 126 || position > end) {
+    if (position > end) {
         return @"its DisplayID block is damaged";
     }
     if (position + size > 126) {

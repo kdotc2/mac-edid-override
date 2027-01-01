@@ -40,7 +40,15 @@ case "\$OUT" in
     *) printf '#!/bin/bash\n' > "\$OUT"; chmod +x "\$OUT" ;;
 esac
 STUB
-printf '#!/bin/bash\n[ "$1" != list ]\n' > "$WORK/bin/launchctl"
+cat > "$WORK/bin/launchctl" <<'STUB'
+#!/bin/bash
+# With $HOME/.daemon-stuck the daemon stays loaded and cannot be unloaded
+if [ -e "$HOME/.daemon-stuck" ]; then
+    [ "$1" = list ] && exit 0
+    exit 1
+fi
+[ "$1" != list ]
+STUB
 chmod +x "$WORK/bin/clang" "$WORK/bin/launchctl"
 
 DELL_CUSTOM="$REPO/edids/dell-u4025qw.bin"
@@ -88,6 +96,29 @@ new_case migrate-invalid
 head -c 128 "$DELL_CUSTOM" > "$INSTALLED/edid.bin"
 check "migration: an invalid edid.bin doesn't stop the install" run ./install.sh 10AC0843 "$DELL_CUSTOM"
 check "migration: an invalid edid.bin is kept as edid.bin.old" [ -e "$INSTALLED/edid.bin.old" ]
+
+new_case migrate-locked
+cp "$DELL_CUSTOM" "$INSTALLED/edid.bin"
+cp "$DELL" "$CASE/displays/1.factory"
+cp "$DELL_CUSTOM" "$CASE/displays/1.override"
+touch "$CASE/displays/1.locked"
+check "migration: a failed clear stops the install" refuses ./install.sh
+check "migration: the error says the override is still active" grep -q "still active after clearing" "$CASE/out"
+check "migration: the old file is kept for a retry" cmp -s "$DELL_CUSTOM" "$INSTALLED/edid.bin"
+check "migration: no EDID is moved into edids" [ ! -e "$INSTALLED/edids/10AC0843.bin" ]
+check "migration: no binaries are installed" [ ! -e "$INSTALLED/edid_override" ]
+
+new_case migrate-stuck-daemon
+cp "$DELL_CUSTOM" "$INSTALLED/edid.bin"
+mkdir -p "$CASE/home/Library/LaunchAgents"
+touch "$CASE/home/Library/LaunchAgents/com.edid-override.plist" "$CASE/home/.daemon-stuck"
+cp "$DELL" "$CASE/displays/1.factory"
+cp "$DELL_CUSTOM" "$CASE/displays/1.override"
+check "daemon: a daemon that won't stop stops the install" refuses ./install.sh
+check "daemon: the error says it is still running" grep -q "still running" "$CASE/out"
+check "daemon: the old override is not cleared" [ ! -e "$CASE/displays/calls" ]
+check "daemon: the old file is kept" cmp -s "$DELL_CUSTOM" "$INSTALLED/edid.bin"
+check "daemon: no binaries are installed" [ ! -e "$INSTALLED/edid_override" ]
 
 new_case two-monitors
 cp "$OTHER" "$CASE/displays/1.factory"

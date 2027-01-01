@@ -166,6 +166,19 @@ static void testAddModes(NSData *dell, NSData *factory) {
     fixChecksums(version2);
     CHECK(addModes(version2, @[@"5120x2160@100"]) == nil);
 
+    // A section length that runs past its block is refused, also when the file ends there
+    NSMutableData *badLength = [NSMutableData dataWithData:factory];
+    ((uint8_t *)badLength.mutableBytes)[256 + 2] = 0xFF;
+    fixChecksums(badLength);
+    CHECK(addModes(badLength, @[@"5120x2160@100"]) == nil);
+    NSMutableData *walkPastEnd = [NSMutableData dataWithData:[factory subdataWithRange:NSMakeRange(0, 256)]];
+    uint8_t *tail = (uint8_t *)walkPastEnd.mutableBytes;
+    ((uint8_t *)walkPastEnd.mutableBytes)[126] = 1;
+    tail[128] = 0x70; tail[129] = 0x12; tail[130] = 0xFF;
+    memset(tail + 131, 0x21, 125);
+    fixChecksums(walkPastEnd);
+    CHECK(addModes(walkPastEnd, @[@"5120x2160@100"]) == nil);
+
     // Pixel clock over 24 bits
     CHECK(addModes(noDisplayID, @[@"16384x16384@500"]) == nil);
     CHECK(addModes(noDisplayID, @[@"16384x8192@500"]) != nil);

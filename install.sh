@@ -73,15 +73,34 @@ echo ""
 # Install files
 echo "Installing..."
 mkdir -p "$EDID_DIR"
-# Stop the daemon and delete the old binaries: macOS kills a signed binary that was overwritten in place
+# Stop the daemon and delete the old binaries: macOS kills a signed binary that was overwritten in place.
+# Confirm it really stopped, or the old daemon could reapply the old EDID during the migration below
 if [ -f "$LAUNCH_AGENT" ]; then
     launchctl unload "$LAUNCH_AGENT" 2>/dev/null || true
+fi
+daemon_running() {
+    launchctl list com.edid-override >/dev/null 2>&1 || pgrep -f "$INSTALL_DIR/edid_override --daemon" >/dev/null
+}
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    daemon_running || break
+    sleep 0.5
+done
+if daemon_running; then
+    echo "ERROR: the EDID override daemon is still running, so nothing was installed."
+    echo "Stop it with: launchctl unload \"$LAUNCH_AGENT\"   (or: pkill -f \"$INSTALL_DIR/edid_override --daemon\")"
+    echo "Then run ./install.sh again."
+    exit 1
 fi
 # Older versions applied a single edid.bin to the first external display, whatever its model.
 # Clear that override first, so the display is matched by its own ID and not by the old EDID's
 if [ -f "$OLD_EDID" ]; then
     echo "  Migrating $OLD_EDID"
-    "$SCRIPT_DIR/edid_override" --clear "$OLD_EDID" || echo "  WARNING: could not clear the old override, replug the monitor"
+    if ! "$SCRIPT_DIR/edid_override" --clear "$OLD_EDID"; then
+        echo "ERROR: could not clear the old EDID override, so nothing was installed."
+        echo "The old file is kept at $OLD_EDID. Replug the monitor, then run ./install.sh again."
+        echo "The daemon stays stopped until then."
+        exit 1
+    fi
     OLD_ID="$("$SCRIPT_DIR/edid_override" --id "$OLD_EDID" 2>/dev/null)" || OLD_ID=""
     if [ -n "$OLD_ID" ] && [ ! -f "$EDID_DIR/$OLD_ID.bin" ]; then
         mv "$OLD_EDID" "$EDID_DIR/$OLD_ID.bin"

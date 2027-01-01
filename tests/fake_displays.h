@@ -3,6 +3,7 @@
 //   N.factory   EDID of the monitor
 //   N.override  active override
 //   N.stubborn  if present, the display ignores overrides
+//   N.locked    if present, the display keeps its override when it is cleared
 //   calls       log of "set N" and "clear N"
 #import <Foundation/Foundation.h>
 #include <IOKit/IOKitLib.h>
@@ -57,7 +58,9 @@ static IOReturn fakeSetEDID(CFTypeRef service, uint32_t mode, CFDataRef edid) {
     fprintf(calls, "%s %d\n", mode ? "set" : "clear", display);
     fclose(calls);
     if (mode == 0) {
-        unlink(fakePath(display, @"override").UTF8String);
+        if (!fakeExists(display, @"locked")) {
+            unlink(fakePath(display, @"override").UTF8String);
+        }
     } else if (!fakeExists(display, @"stubborn")) {
         [(__bridge NSData *)edid writeToFile:fakePath(display, @"override") atomically:YES];
     }
