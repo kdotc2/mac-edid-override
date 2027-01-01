@@ -143,10 +143,9 @@ static uint8_t checksum(const uint8_t *bytes, int count) {
     return -sum;
 }
 
-// Returns nil if the file can't be read or is not an intact EDID
-static NSData *readEDIDFile(NSString *path) {
+// Returns nil if the data is missing or not an intact EDID
+static NSData *intactEDID(NSData *edid) {
     static const uint8_t header[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
-    NSData *edid = [NSData dataWithContentsOfFile:path];
     if (edid.length == 0 || edid.length % 128 != 0) {
         return nil;
     }
@@ -164,6 +163,11 @@ static NSData *readEDIDFile(NSString *path) {
         return nil;
     }
     return edid;
+}
+
+// Returns nil if the file can't be read or is not an intact EDID
+static NSData *readEDIDFile(NSString *path) {
+    return intactEDID([NSData dataWithContentsOfFile:path]);
 }
 
 // EDID bytes 8-11 hold the manufacturer and product code, e.g. "10AC0843" for a Dell U4025QW
@@ -409,7 +413,14 @@ static int doClear(NSString *path) {
     CFArrayRef services = copyExternalAVServices(nil);
     for (CFIndex i = 0; i < CFArrayGetCount(services); i++) {
         IOAVServiceRef avSvc = CFArrayGetValueAtIndex(services, i);
-        if (![currentEDID(avSvc) isEqualToData:edid]) {
+        NSData *before = currentEDID(avSvc);
+        // An unreadable display could still have the override, so it can't be skipped
+        if (!before) {
+            fprintf(stderr, "Cannot read the EDID of an external display, so the override can't be verified.\n");
+            failed = 1;
+            continue;
+        }
+        if (![before isEqualToData:edid]) {
             continue;
         }
         IOReturn r = setVEDID(avSvc, 0, NULL);
@@ -423,18 +434,17 @@ static int doClear(NSString *path) {
         for (int wait = 0; wait < 10; wait++) {
             usleep(500000);
             current = currentEDID(avSvc);
-            if (current && ![current isEqualToData:edid]) {
+            if (intactEDID(current) && ![current isEqualToData:edid]) {
                 break;
             }
         }
-        // Still the old EDID (or unreadable) after the wait: the override was not cleared
-        if (!current || [current isEqualToData:edid]) {
-            fprintf(stderr, "Override still active after clearing, replug the monitor and try again.\n");
+        // The readback must be a complete EDID, with a monitor ID, that is not the old override
+        if (!intactEDID(current) || [current isEqualToData:edid]) {
+            fprintf(stderr, "Override still active after clearing, or unreadable. Replug the monitor and try again.\n");
             failed = 1;
             continue;
         }
-        NSString *monitorID = monitorIDFromEDID(current);
-        printf("Override cleared, this display is monitor %s.\n", monitorID.UTF8String);
+        printf("Override cleared, this display is monitor %s.\n", monitorIDFromEDID(current).UTF8String);
     }
     CFRelease(services);
     return failed;

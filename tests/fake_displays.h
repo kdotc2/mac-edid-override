@@ -4,6 +4,8 @@
 //   N.override  active override
 //   N.stubborn  if present, the display ignores overrides
 //   N.locked    if present, the display keeps its override when it is cleared
+//   N.corrupt   if present, clearing leaves a readback that is not an EDID
+//   N.unreadable if present, the display can't be read
 //   calls       log of "set N" and "clear N"
 #import <Foundation/Foundation.h>
 #include <IOKit/IOKitLib.h>
@@ -46,6 +48,10 @@ static CFTypeRef fakeCreate(CFAllocatorRef allocator, io_service_t service) {
 
 static IOReturn fakeCopyEDID(CFTypeRef service, CFDataRef *edid) {
     int display = [(__bridge NSNumber *)service intValue];
+    if (fakeExists(display, @"unreadable")) {
+        *edid = NULL;
+        return 0;
+    }
     NSString *kind = fakeExists(display, @"override") ? @"override" : @"factory";
     NSData *data = [NSData dataWithContentsOfFile:fakePath(display, kind)];
     *edid = data ? CFDataCreate(NULL, data.bytes, data.length) : NULL;
@@ -58,7 +64,10 @@ static IOReturn fakeSetEDID(CFTypeRef service, uint32_t mode, CFDataRef edid) {
     fprintf(calls, "%s %d\n", mode ? "set" : "clear", display);
     fclose(calls);
     if (mode == 0) {
-        if (!fakeExists(display, @"locked")) {
+        if (fakeExists(display, @"corrupt")) {
+            // Reads back as 128 zero bytes, which is not an EDID
+            [[NSMutableData dataWithLength:128] writeToFile:fakePath(display, @"override") atomically:YES];
+        } else if (!fakeExists(display, @"locked")) {
             unlink(fakePath(display, @"override").UTF8String);
         }
     } else if (!fakeExists(display, @"stubborn")) {

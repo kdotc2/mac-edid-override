@@ -108,6 +108,26 @@ check "migration: the old file is kept for a retry" cmp -s "$DELL_CUSTOM" "$INST
 check "migration: no EDID is moved into edids" [ ! -e "$INSTALLED/edids/10AC0843.bin" ]
 check "migration: no binaries are installed" [ ! -e "$INSTALLED/edid_override" ]
 
+new_case migrate-unreadable
+cp "$DELL_CUSTOM" "$INSTALLED/edid.bin"
+cp "$DELL" "$CASE/displays/1.factory"
+cp "$DELL_CUSTOM" "$CASE/displays/1.override"
+touch "$CASE/displays/1.unreadable"
+check "migration: an unreadable display stops the install" refuses ./install.sh
+check "migration: the error says the override can't be verified" grep -q "can't be verified" "$CASE/out"
+check "migration: the old file is kept" cmp -s "$DELL_CUSTOM" "$INSTALLED/edid.bin"
+check "migration: no binaries are installed" [ ! -e "$INSTALLED/edid_override" ]
+
+new_case migrate-corrupt-readback
+cp "$DELL_CUSTOM" "$INSTALLED/edid.bin"
+cp "$DELL" "$CASE/displays/1.factory"
+cp "$DELL_CUSTOM" "$CASE/displays/1.override"
+touch "$CASE/displays/1.corrupt"
+check "migration: a corrupt readback after clearing stops the install" refuses ./install.sh
+check "migration: the error says the override is still active" grep -q "still active after clearing" "$CASE/out"
+check "migration: the old file is kept" cmp -s "$DELL_CUSTOM" "$INSTALLED/edid.bin"
+check "migration: no binaries are installed" [ ! -e "$INSTALLED/edid_override" ]
+
 new_case migrate-stuck-daemon
 cp "$DELL_CUSTOM" "$INSTALLED/edid.bin"
 mkdir -p "$CASE/home/Library/LaunchAgents"
